@@ -1,17 +1,21 @@
 import { useState, useEffect } from 'react';
 import { View, TextInput, FlatList, Text, StyleSheet, Button, KeyboardAvoidingView, Platform, Animated } from 'react-native';
-import axios from 'axios';
-import { useTheme } from '../context/ThemeContext';
+import { useTheme } from './context/ThemeContext';
 import { auth, db } from '../firebase'; // Make sure you have Firebase connected
 import { collection, addDoc, query, orderBy, onSnapshot, serverTimestamp } from 'firebase/firestore';
 
-const OPENAI_API_KEY = 'your-openai-api-key-here'; // <-- put your key here
+// Public app configuration: the service must keep its AI provider key on the server.
+const configuredEndpoint = process.env.EXPO_PUBLIC_CHAT_ENDPOINT ?? '';
+const CHAT_ENDPOINT = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[^\s]*)?$/.test(configuredEndpoint)
+  ? configuredEndpoint
+  : '';
 
 export default function ChatbotScreen() {
   const { theme } = useTheme();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [status, setStatus] = useState('');
 
   useEffect(() => {
     const user = auth.currentUser;
@@ -49,34 +53,33 @@ export default function ChatbotScreen() {
   };
 
   const sendMessage = async () => {
-    if (!input.trim()) return;
-
-    const userText = input;
-    setInput('');
+    const user = auth.currentUser;
+    const userText = input.trim();
+    if (!user || !userText || loading || !CHAT_ENDPOINT) return;
+    setStatus('');
     setLoading(true);
-
-    await saveMessage(userText, 'user'); // Save user message first
-
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const response = await axios.post(
-        'https://api.openai.com/v1/chat/completions',
-        {
-          model: 'gpt-3.5-turbo',
-          messages: [{ role: 'user', content: userText }]
-        },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${OPENAI_API_KEY}`
-          }
-        }
-      );
-
-      const aiText = response.data.choices[0].message.content.trim();
-      await saveMessage(aiText, 'bot'); // Save AI message
-    } catch (error) {
-      console.error('Chatbot API Error:', error.message);
+      const idToken = await user.getIdToken();
+      const response = await fetch(CHAT_ENDPOINT, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({ message: userText }),
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error('Chat service unavailable');
+      const result = await response.json();
+      const reply = typeof result.reply === 'string' ? result.reply.trim() : '';
+      if (!reply || auth.currentUser?.uid !== user.uid) return;
+      setInput('');
+      await saveMessage(userText, 'user');
+      await saveMessage(reply, 'bot');
+    } catch {
+      setStatus('Chat is unavailable right now.');
     } finally {
+      clearTimeout(timeout);
       setLoading(false);
     }
   };
@@ -115,16 +118,20 @@ export default function ChatbotScreen() {
         </View>
       )}
 
+      {!CHAT_ENDPOINT && <Text>Chat is unavailable until a secure chat service is configured.</Text>}
+      {!!status && <Text>{status}</Text>}
       <View style={styles.inputContainer}>
         <TextInput
           style={[styles.input, { color: theme.colors.text, borderColor: theme.colors.text }]}
           value={input}
+          maxLength={2000}
+          editable={!!CHAT_ENDPOINT && !loading}
           onChangeText={setInput}
           placeholder="Ask me anything..."
           placeholderTextColor={theme.colors.text}
           onSubmitEditing={sendMessage}
         />
-        <Button title="Send" onPress={sendMessage} />
+        <Button title="Send" onPress={sendMessage} disabled={!CHAT_ENDPOINT || loading} />
       </View>
     </KeyboardAvoidingView>
   );
